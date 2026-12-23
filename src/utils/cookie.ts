@@ -36,16 +36,22 @@ export type CookieConstraint<Name> =
       : CookieOptions
 
 const algorithm = { name: 'HMAC', hash: 'SHA-256' }
+const textEncoder = new TextEncoder()
 
 const getCryptoKey = async (secret: string | BufferSource): Promise<CryptoKey> => {
-  const secretBuf = typeof secret === 'string' ? new TextEncoder().encode(secret) : secret
+  const secretBuf = typeof secret === 'string' ? textEncoder.encode(secret) : secret
   return await crypto.subtle.importKey('raw', secretBuf, algorithm, false, ['sign', 'verify'])
 }
 
 // 0xFF never appears in UTF-8 (RFC 3629), so a signature made for a plain string, as in v4, never matches.
 // A cookie name can not contain "=", so the name and the value can not be confused.
-const signedData = (name: string, value: string): Uint8Array<ArrayBuffer> =>
-  new Uint8Array([0xff, ...new TextEncoder().encode(`${name}=${value}`)])
+const signedData = (name: string, value: string): Uint8Array<ArrayBuffer> => {
+  const encoded = textEncoder.encode(`${name}=${value}`)
+  const out = new Uint8Array(encoded.length + 1)
+  out[0] = 0xff
+  out.set(encoded, 1)
+  return out
+}
 
 const makeSignature = async (
   name: string,
@@ -81,43 +87,49 @@ const verifySignature = async (
 
 // all alphanumeric chars and all of _!#$%&'*.^`|~+-
 // (see: https://datatracker.ietf.org/doc/html/rfc6265#section-4.1.1)
-// used only when producing cookies via serialize(); parsing uses the relaxed regex below
+// used only when producing cookies via serialize(); parsing uses the relaxed check below
 const validCookieNameRegEx = /^[\w!#$%&'*.^`|~+-]+$/
 
-// all ASCII chars 33-126 except 34, 59, 61, and 92 (i.e. "!" to "~" but not double quote, semicolon, equals, or backslash)
-// the strict RFC 6265 token rule above is a requirement for cookie producers; when consuming
-// the Cookie header we accept the names other producers emit in the wild, e.g. "paraglide:lang"
-// (see: https://datatracker.ietf.org/doc/html/draft-ietf-httpbis-rfc6265bis#section-5.6 and https://github.com/honojs/hono/issues/3189)
-const relaxedCookieNameRegEx = /^[!#-:<>-[\]-~]+$/
+const invalidAttrRegEx = /[;\r\n]/
 
-// all ASCII chars 32-126 except 34, 59, and 92 (i.e. space to tilde but not double quote, semicolon, or backslash)
-// (see: https://datatracker.ietf.org/doc/html/rfc6265#section-4.1.1)
-//
-// note: the spec also prohibits comma and space, but we allow both since they are very common in the real world
-// (see: https://github.com/golang/go/issues/7243)
-const validCookieValueRegEx = /^[ !#-:<-[\]-~]*$/
+const assertValidAttr = (key: string, val: string | undefined): void => {
+  if (val && invalidAttrRegEx.test(val)) {
+    throw new Error(`${key} must not contain ";", "\\r", or "\\n"`)
+  }
+}
 
-const trimCookieWhitespace = (value: string): string => {
-  let start = 0
-  let end = value.length
-
+const trimStart = (s: string, start: number, end: number): number => {
   while (start < end) {
-    const charCode = value.charCodeAt(start)
-    if (charCode !== 0x20 && charCode !== 0x09) {
+    const c = s.charCodeAt(start)
+    if (c !== 0x20 && c !== 0x09) {
       break
     }
     start++
   }
+  return start
+}
 
+const trimEnd = (s: string, start: number, end: number): number => {
   while (end > start) {
-    const charCode = value.charCodeAt(end - 1)
-    if (charCode !== 0x20 && charCode !== 0x09) {
+    const c = s.charCodeAt(end - 1)
+    if (c !== 0x20 && c !== 0x09) {
       break
     }
     end--
   }
+  return end
+}
 
-  return start === 0 && end === value.length ? value : value.slice(start, end)
+// ASCII min..126 except 34 ("), 59 (;), 92 (\), and for names 61 (=).
+// ';' and '=' are already excluded by the indexOf(';') / indexOf('=') pair bounds.
+const isValidCookieChars = (s: string, start: number, end: number, min: number): boolean => {
+  for (let i = start; i < end; i++) {
+    const c = s.charCodeAt(i)
+    if (c < min || c > 0x7e || c === 0x22 || c === 0x5c) {
+      return false
+    }
+  }
+  return true
 }
 
 export const parse = (cookie: string, name?: string): Cookie => {
@@ -125,35 +137,54 @@ export const parse = (cookie: string, name?: string): Cookie => {
     // Fast-path: return immediately if the demanded-key is not in the cookie string
     return {}
   }
-  const pairs = cookie.split(';')
   const parsedCookie: Cookie = Object.create(null)
-  for (const pairStr of pairs) {
-    const valueStartPos = pairStr.indexOf('=')
-    if (valueStartPos === -1) {
+  const len = cookie.length
+  let pos = 0
+  do {
+    let semi = cookie.indexOf(';', pos)
+    if (semi === -1) {
+      semi = len
+    }
+    const eq = cookie.indexOf('=', pos)
+    let nameStart = pos
+    pos = semi + 1
+    if (eq === -1 || eq >= semi) {
       continue
     }
 
-    const cookieName = trimCookieWhitespace(pairStr.substring(0, valueStartPos))
+    nameStart = trimStart(cookie, nameStart, eq)
+    const nameEnd = trimEnd(cookie, nameStart, eq)
     if (
-      (name && name !== cookieName) ||
-      !relaxedCookieNameRegEx.test(cookieName) ||
-      cookieName in parsedCookie
+      nameEnd <= nameStart ||
+      (name && (nameEnd - nameStart !== name.length || !cookie.startsWith(name, nameStart))) ||
+      !isValidCookieChars(cookie, nameStart, nameEnd, 0x21)
     ) {
       continue
     }
 
-    let cookieValue = trimCookieWhitespace(pairStr.substring(valueStartPos + 1))
-    if (cookieValue.length >= 2 && cookieValue.startsWith('"') && cookieValue.endsWith('"')) {
-      cookieValue = cookieValue.slice(1, -1)
+    const cookieName = name || cookie.slice(nameStart, nameEnd)
+    if (cookieName in parsedCookie) {
+      continue
     }
-    if (validCookieValueRegEx.test(cookieValue)) {
-      parsedCookie[cookieName] = tryDecodeURIComponent(cookieValue)
+
+    let valStart = trimStart(cookie, eq + 1, semi)
+    let valEnd = trimEnd(cookie, valStart, semi)
+    if (
+      valEnd - valStart >= 2 &&
+      cookie.charCodeAt(valStart) === 0x22 &&
+      cookie.charCodeAt(valEnd - 1) === 0x22
+    ) {
+      valStart++
+      valEnd--
+    }
+    if (isValidCookieChars(cookie, valStart, valEnd, 0x20)) {
+      parsedCookie[cookieName] = tryDecodeURIComponent(cookie.slice(valStart, valEnd))
       if (name) {
         // Fast-path: return only the demanded-key immediately. Other keys are not needed.
         break
       }
     }
-  }
+  } while (pos < len)
   return parsedCookie
 }
 
@@ -191,31 +222,32 @@ const _serialize = (name: string, value: string, opt: CookieOptions = {}): strin
 
   let cookie = `${name}=${value}`
 
-  if (/^__secure-/i.test(name) && !opt.secure) {
-    // https://datatracker.ietf.org/doc/html/draft-ietf-httpbis-rfc6265bis-22#section-4.1.3.1
-    throw new Error('__Secure- Cookie must have Secure attributes')
-  }
-
-  if (/^__host-/i.test(name)) {
-    // https://datatracker.ietf.org/doc/html/draft-ietf-httpbis-rfc6265bis-22#section-4.1.3.2
-    if (!opt.secure) {
-      throw new Error('__Host- Cookie must have Secure attributes')
+  if (name.charCodeAt(0) === 95 && name.charCodeAt(1) === 95) {
+    if (/^__secure-/i.test(name) && !opt.secure) {
+      // https://datatracker.ietf.org/doc/html/draft-ietf-httpbis-rfc6265bis-22#section-4.1.3.1
+      throw new Error('__Secure- Cookie must have Secure attributes')
     }
 
-    if (opt.path !== '/') {
-      throw new Error('__Host- Cookie must have Path attributes with "/"')
-    }
+    if (/^__host-/i.test(name)) {
+      // https://datatracker.ietf.org/doc/html/draft-ietf-httpbis-rfc6265bis-22#section-4.1.3.2
+      if (!opt.secure) {
+        throw new Error('__Host- Cookie must have Secure attributes')
+      }
 
-    if (opt.domain) {
-      throw new Error('__Host- Cookie must not have Domain attributes')
-    }
-  }
+      if (opt.path !== '/') {
+        throw new Error('__Host- Cookie must have Path attributes with "/"')
+      }
 
-  for (const key of ['domain', 'path', 'sameSite', 'priority'] as (keyof CookieOptions)[]) {
-    if (opt[key] && /[;\r\n]/.test(opt[key] as string)) {
-      throw new Error(`${key} must not contain ";", "\\r", or "\\n"`)
+      if (opt.domain) {
+        throw new Error('__Host- Cookie must not have Domain attributes')
+      }
     }
   }
+
+  assertValidAttr('domain', opt.domain)
+  assertValidAttr('path', opt.path)
+  assertValidAttr('sameSite', opt.sameSite)
+  assertValidAttr('priority', opt.priority)
 
   if (opt && typeof opt.maxAge === 'number' && opt.maxAge >= 0) {
     if (opt.maxAge > 34560000) {
